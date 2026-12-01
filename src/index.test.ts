@@ -447,3 +447,100 @@ describe("default export — PreToolUse hook that never reads a large stdin", ()
 		}
 	});
 });
+
+describe("default export — PreToolUse permission decision", () => {
+	const forcePush = "git push --force origin main";
+	const forcePushReason = "Force push rewrites remote history — explicit approval required.";
+	const cases: { title: string; stdout: string; command?: string; expected: unknown }[] = [
+		{
+			title: "blocks a hook-specific ask with its reason",
+			stdout: JSON.stringify({
+				hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: forcePushReason },
+			}),
+			command: forcePush,
+			expected: { block: true, reason: forcePushReason },
+		},
+		{
+			title: "blocks a defer with its reason",
+			stdout: JSON.stringify({ hookSpecificOutput: { permissionDecision: "defer", permissionDecisionReason: "later" } }),
+			expected: { block: true, reason: "later" },
+		},
+		{
+			title: "blocks a top-level ask with its reason",
+			stdout: JSON.stringify({ permissionDecision: "ask", permissionDecisionReason: "r" }),
+			expected: { block: true, reason: "r" },
+		},
+		{
+			title: "blocks a deny with its reason",
+			stdout: JSON.stringify({ hookSpecificOutput: { permissionDecision: "deny", permissionDecisionReason: "nope" } }),
+			expected: { block: true, reason: "nope" },
+		},
+		{
+			title: "blocks a legacy block decision with its reason",
+			stdout: JSON.stringify({ decision: "block", reason: "r" }),
+			expected: { block: true, reason: "r" },
+		},
+		{
+			title: "lets an allow through",
+			stdout: JSON.stringify({ hookSpecificOutput: { permissionDecision: "allow" } }),
+			expected: undefined,
+		},
+		{
+			title: "lets a legacy approve through",
+			stdout: JSON.stringify({ decision: "approve" }),
+			expected: undefined,
+		},
+		{ title: "lets empty stdout through", stdout: "", expected: undefined },
+		{ title: "lets a non-JSON line through", stdout: "all good", expected: undefined },
+		{ title: "lets malformed JSON through", stdout: '{"permissionDecision": "ask"', expected: undefined },
+	];
+
+	async function toolCallResult(stdout: string, command: string): Promise<unknown> {
+		const sandbox = mkdtempSync(join(tmpdir(), "pi-claude-hooks-decision-"));
+		const previousHome = process.env.HOME;
+		try {
+			const home = join(sandbox, "home");
+			const project = join(sandbox, "project");
+			mkdirSync(home, { recursive: true });
+			mkdirSync(join(project, ".claude"), { recursive: true });
+			const printed = join(sandbox, "stdout.txt");
+			writeFileSync(printed, stdout);
+			writeSettings(join(project, ".claude"), {
+				PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `cat '${printed}'; exit 0` }] }],
+			});
+			const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => unknown>();
+			const fakePi = {
+				on: (name: string, handler: (event: unknown, ctx: ExtensionContext) => unknown) => handlers.set(name, handler),
+				events: { on() {} },
+			};
+			piClaudeHooks(fakePi as unknown as Parameters<typeof piClaudeHooks>[0]);
+			process.env.HOME = home;
+			return await handlers.get("tool_call")!(
+				{ toolName: "bash", toolCallId: "tool-decision", input: { command } },
+				fakeCtx(project),
+			);
+		} finally {
+			if (previousHome === undefined) delete process.env.HOME;
+			else process.env.HOME = previousHome;
+			rmSync(sandbox, { recursive: true, force: true });
+		}
+	}
+
+	for (const { title, stdout, command, expected } of cases) {
+		it(title, async () => {
+			assert.deepStrictEqual(await toolCallResult(stdout, command ?? "ls -la"), expected);
+		});
+	}
+
+	it("blocks an ask without a reason and names the decision", async () => {
+		const result = (await toolCallResult(JSON.stringify({ permissionDecision: "ask" }), "ls")) as { block: boolean; reason: string };
+		assert.strictEqual(result.block, true);
+		assert.match(result.reason, /ask/);
+	});
+
+	it("blocks a defer without a reason and names the decision", async () => {
+		const result = (await toolCallResult(JSON.stringify({ permissionDecision: "defer" }), "ls")) as { block: boolean; reason: string };
+		assert.strictEqual(result.block, true);
+		assert.match(result.reason, /defer/);
+	});
+});

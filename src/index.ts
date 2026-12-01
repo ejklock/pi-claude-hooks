@@ -235,17 +235,18 @@ function resolveDecision(parsed: AdvancedJsonHookOutput): string | undefined {
 	return parsed.hookSpecificOutput?.permissionDecision ?? parsed.permissionDecision ?? parsed.decision;
 }
 
+function resolveExplicitReason(parsed: AdvancedJsonHookOutput): string | undefined {
+	return parsed.hookSpecificOutput?.permissionDecisionReason ?? parsed.permissionDecisionReason ?? parsed.reason;
+}
+
 function resolveReason(parsed: AdvancedJsonHookOutput): string {
-	return (
-		parsed.hookSpecificOutput?.permissionDecisionReason ??
-		parsed.permissionDecisionReason ??
-		parsed.reason ??
-		"Blocked by a PreToolUse hook."
-	);
+	return resolveExplicitReason(parsed) ?? "Blocked by a PreToolUse hook.";
 }
 
 // Claude's PreToolUse advanced JSON: either {hookSpecificOutput:{permissionDecision:"deny",…}}
 // or the legacy {decision:"block", reason}. Parse the last non-empty stdout line as JSON.
+// "ask" and "defer" block too: pi has no permission prompt, so letting them through
+// would turn "needs approval" into "approved".
 function jsonBlockReason(stdout: string): string | null {
 	const line = stdout.trim().split("\n").pop()?.trim();
 	if (!line || !line.startsWith("{")) return null;
@@ -254,6 +255,12 @@ function jsonBlockReason(stdout: string): string | null {
 		const decision = resolveDecision(parsed);
 		if (decision === "deny" || decision === "block") {
 			return resolveReason(parsed);
+		}
+		if (decision === "ask" || decision === "defer") {
+			return (
+				resolveExplicitReason(parsed) ??
+				`PreToolUse hook answered "${decision}"; pi has no permission prompt, so the tool call is blocked.`
+			);
 		}
 	} catch {
 		return null;
@@ -314,7 +321,7 @@ interface HookEvaluation {
 	note?: string;
 }
 
-// Exit code 2, or Claude's advanced-JSON deny/block decision, blocks the tool
+// Exit code 2, or Claude's advanced-JSON deny/block/ask/defer decision, blocks the tool
 // call; any other non-empty stdout becomes a note surfaced via notify.
 async function evaluatePreToolUseHook(hook: HookCommand, stdin: string, cwd: string): Promise<HookEvaluation> {
 	const result = await runHookCommand(
